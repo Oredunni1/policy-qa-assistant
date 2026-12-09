@@ -4,4 +4,4 @@ __pycache__/
 *.pyc
 .pytest_cache/
 fix_results.py
-results_not_filled.csv
+results_not_filed.csv
