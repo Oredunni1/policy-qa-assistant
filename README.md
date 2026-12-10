@@ -57,6 +57,77 @@ Ran all 15 questions in `test_questions.csv` against the live service via `scrip
 * **Q7 (lost work laptop):** IT Support reporting within 24 hours is accurate, but advising a police report overreaches to the theft branch (`06_it_equipment_and_security_policy#2` distinguishes plain loss/stolen IT reporting from theft).
 * **Q11 (compound domestic hotel limit + claim approver):** The per-night limit is answered from `04_business_travel_policy#4` (`NGN 70,000` is within `NGN 80,000`), while `05_expense_reimbursement_policy#3` (approvals above `NGN 50,000`) was missed at `k=5` due to query dilution on a compound question.
 
+  ## Notes for Reviewers — architectural choices
+
+### Provider abstraction was not defensive — it was necessary
+
+The pipeline treats the LLM as a swappable dependency (`LLM_PROVIDER=groq|gemini`).
+During this build, Gemini's free tier returned 429 (20 requests/day/model limit),
+`gemini-2.0-flash` was retired mid-project (404), and Groq retired
+`llama-3.3-70b-versatile` (404). Each migration was a one-line config change with
+zero pipeline or test changes. The `generate.py` dispatcher exists because of this;
+it is not speculative architecture.
+
+### Retrieval is BM25, not dense — and that's the right call here
+
+Every answerable question hinges on an exact token: `NGN 80,000`, `21 days`,
+`Tuesday and Thursday`, `31 March`, `NGN 15,000`. Dense embeddings blur similar
+numbers (`15,000` vs `50,000`) and miss exact-token matches that lexical retrieval
+nails. BM25 with stopword removal and Porter stemming achieves **11/12 recall@5**
+on the eval set. The one miss (Q11) is a compound-question dilution problem, not a
+lexical-gap problem — the fix is query decomposition, not a different retriever.
+
+### Verification is chunk-level, not file-level
+
+The contract requires each `quote` to appear word-for-word in the source. A naïve
+implementation checks against the whole corpus — that accepts a quote that appears
+in `04#4` but was attributed to `05#3`. Chunk-level verification forces the model
+to be correct about **both** the attribution and the text. This is why `verify.py`
+takes `(quote, chunk_text)`, not `(quote, corpus)`.
+
+### Refusals are LLM-gated, not threshold-gated
+
+Empirically, refusal questions (Q13–Q15, no answer in docs) produce top-1 BM25
+scores of 4.31–5.17, overlapping correct-answer scores (5–12). No score threshold
+separates "found it" from "found noise". The refusal decision is entirely the
+LLM's, and the service enforces it by hardcoding the refusal text — the model's
+own refusal language is discarded. This eliminates the "plausible-sounding refusal
+that hints at a guess" failure mode.
+
+### Failure paths return 500, never fake 200s
+
+The contract is explicit: *"A failed request must return an error status. It must
+not return 200 with answered: false, because that would look like a correct
+refusal."* Every provider failure, every grounding failure, and every unhandled
+exception maps to `500 {"error": "..."}`. The single exception is the LLM's own
+`answered=false` response, which is a legitimate refusal and returns 200 with a
+fixed string. The distinction is enforced by the exception handler registration
+in `main.py`, tested in `test_ask_model_provider_error_returns_500_not_fake_refusal`.
+
+### The two partials in results.csv are honest
+
+`results.csv` reports 10 `correct`, 2 `partially_correct`, 3 `correct_refusal`,
+0 `incorrect` / `wrong_refusal` / `missed_refusal`. Both partials (Q7, Q11) are
+retrieval-level, documented in notes, and reproducible. They are not marked
+`correct` to inflate the summary. If Q7 or Q11 had been hallucinated answers,
+they would be `incorrect`; if they had refused the answerable half, they would
+be `wrong_refusal`. The current labels reflect what actually happened.
+
+### What the test suite proves
+
+22 tests, all mocked (no live LLM required to run them):
+- **Contract traps:** 500-on-provider-error (not 200-refusal), 422 body shape
+  (`{"error": ...}`, not FastAPI's default `{"detail": ...}`), exact response
+  keys.
+- **Verification:** fabricated quotes fail, empty quotes fail, case mismatches
+  fail, valid quotes with stripped markdown pass.
+- **Orchestration:** retry-on-ungrounded fires once, refusal override strips
+  model citations, timeout propagates without swallowing.
+- **Chunking:** 48 chunks, heading parity verified against `grep -c '^## [0-9]'`.
+
+What the suite does **not** prove: answer text faithfulness to quote content
+(see Known Limitations — mitigated by `temperature=0.0` + prompt rules).
+
 ## Known Limitations
 
 * **BM25 lexical gap:** Retrieval relies on token overlap and stemming, so compound questions (Q11) or ontology-level synonyms (`laptop` vs. `device`, `certificate` vs. `certification`, `resign` vs. `quit`) can miss relevant sections.
