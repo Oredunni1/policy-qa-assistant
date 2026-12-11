@@ -13,5 +13,7 @@ def call(question: str, chunks: list[dict[str, Any]], *, retry_note: bool = Fals
     if LLM_PROVIDER == "groq":
         from src import generate_groq
         return generate_groq.call(question, chunks, retry_note=retry_note)
-    from src import generate_gemini
-    return generate_gemini.call(question, chunks, retry_note=retry_note)
+    if LLM_PROVIDER == "gemini":
+        from src import generate_gemini
+        return generate_gemini.call(question, chunks, retry_note=retry_note)
+    raise ValueError(f"Unsupported LLM Provider {LLM_PROVIDER}")
